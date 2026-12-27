@@ -1,0 +1,93 @@
+name: Checkpoint 4
+on:
+  push:
+    branches: [feature/checkpoint-4-fastapi]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.event_name == 'push' || (github.head_ref == 'feature/checkpoint-4-fastapi' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: service
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install locked dependencies
+        run: |
+          python -m pip install uv==0.13.1
+          uv sync --locked --python 3.12
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: mypy app
+      - run: pytest -q
+      - name: Generate temporary credentials
+        run: |
+          umask 077
+          python - <<'PY'
+          import secrets
+          with open(".env", "x") as env:
+              print("DEMO_USER=ci", file=env)
+              for key in ("POSTGRES_PASSWORD", "JWT_SECRET", "DEMO_PASSWORD"):
+                  print(key, secrets.token_hex(32), sep="=", file=env)
+          PY
+      - name: Build API
+        run: docker compose build
+      - name: Start PostgreSQL and API
+        run: |
+          docker compose up --wait --wait-timeout 150
+          test "$(docker compose exec -T api id -u)" != 0
+      - name: Verify HTTP, seed, JWT and experiment lifecycle
+        run: |
+          python - <<'PY'
+          import httpx
+          from dotenv import dotenv_values
+
+          env = dotenv_values(".env")
+          with httpx.Client(base_url="http://127.0.0.1:8000", timeout=10) as client:
+              def check(method, path, status=200, **args):
+                  response = client.request(method, path, **args)
+                  if response.status_code != status:
+                      raise RuntimeError(f"{method} {path}: HTTP {response.status_code}")
+                  print(method, path, status)
+                  return response
+
+              assert check("GET", "/health").json()["status"] == "ok"
+              assert check("GET", "/info").json()["name"] == "Swarmodroid Research API"
+              assert "Swagger UI" in check("GET", "/docs").text
+              for task, count in (("H1", 78), ("H2", 260)):
+                  assert check("GET", f"/experiments?hypothesis={task}").json()["total"] == count
+              login = check("POST", "/auth/login", data={
+                  "username": env["DEMO_USER"], "password": env["DEMO_PASSWORD"]
+              })
+              auth = {"Authorization": "Bearer " + login.json()["access_token"]}
+              body = {
+                  "name": "CI", "method": "constant_velocity", "horizon": 2,
+                  "positions": [{"x": 0, "y": 0}, {"x": 3, "y": 0}],
+                  "reference": [{"x": 6, "y": 0}, {"x": 12, "y": 4}]
+              }
+              run = check("POST", "/experiments", 201, headers=auth, json=body).json()
+              path = "/experiments/" + str(run["id"])
+              metrics = check("GET", path + "/metrics").json()
+              assert {m["name"]: m["value"] for m in metrics} == {"ade": 2.5, "fde": 5}
+              check("DELETE", path, 204, headers=auth)
+              check("GET", path, 404)
+          PY
+      - name: Remove containers and temporary credentials
+        if: always()
+        run: |
+          if [ -f .env ]; then
+            trap 'rm -f .env' EXIT
+            docker compose down --volumes --remove-orphans
+          fi
